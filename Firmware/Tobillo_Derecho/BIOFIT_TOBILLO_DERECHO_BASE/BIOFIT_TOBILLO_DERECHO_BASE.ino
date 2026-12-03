@@ -1,5 +1,5 @@
 /*
-  BIOFIT GAME | UNIVERSAL TRACKER v2.3.1 DIAGNOSTIC EXPERIMENTAL + SERIAL PLOTTER EJE_X/EJE_Y/EJE_Z
+  BIOFIT GAME | UNIVERSAL TRACKER v3.0 MULTIRATE EXPERIMENTAL + SERIAL PLOTTER EJE_X/EJE_Y/EJE_Z
   Hardware: Waveshare ESP32-S3-LCD-1.47B (NO Touch), IMU QMI8658A.
   Arduino-ESP32 core 3.3.x; instalar "GFX Library for Arduino".
 
@@ -46,6 +46,7 @@
 #include "BiofitPhaseEvidence.h"
 #include "BiofitLiftCycle.h"
 #include "BiofitDiagnostic.h"
+#include "BiofitAxesRate.h"
 
 // Modo plotter persistente. Evita mezclar texto de depuracion y graficas.
 // Se carga desde NVS en loadConfig(); puede cambiarse con PLOT,1 / PLOT,0.
@@ -76,7 +77,8 @@ static const char UUID_EVENTS[]  = "f9710000-6d68-4b7d-a742-6fae7b5f0002";
 static const char UUID_STATUS[]  = "f9710000-6d68-4b7d-a742-6fae7b5f0003";
 static const char UUID_CONFIG[]  = "f9710000-6d68-4b7d-a742-6fae7b5f0004";
 static const char UUID_RAW[]     = "f9710000-6d68-4b7d-a742-6fae7b5f0005";
-static const char UUID_AXES[]    = "f9710000-6d68-4b7d-a742-6fae7b5f0006"; // extension opcional V2.1
+static const char UUID_AXES[]    = "f9710000-6d68-4b7d-a742-6fae7b5f0006"; // AXES v2
+static const char UUID_AXREF[]   = "f9710000-6d68-4b7d-a742-6fae7b5f0008"; // optional legacy 20 Hz reference
 
 static constexpr int IMU_SDA = 48, IMU_SCL = 47, IMU_INT2 = 12;
 static constexpr int LCD_DC = 41, LCD_CS = 42, LCD_SCLK = 40;
@@ -348,16 +350,99 @@ static void put32(uint8_t *p, uint32_t v) {
 }
 
 struct EventPacket { uint8_t b[16]; uint32_t queuedMs; };
-struct CommandPacket { char text[64]; };
+struct CommandPacket { char text[64]; uint32_t connectionEpoch; };
 QueueHandle_t eventQueue = nullptr, commandQueue = nullptr;
 volatile uint32_t droppedEvents = 0;
 volatile bool bleConnected = false;
 volatile bool requestCalibration = false;
 volatile bool serialCsv = false;
 volatile bool streamRaw = false;
-volatile bool streamAxes = false;
+// All axes control/telemetry/mailbox writes are serialized here. The IMU
+// owns DSP state; the transport owns BLE notification calls.
+portMUX_TYPE axesMux=portMUX_INITIALIZER_UNLOCKED;
+struct AxesMode {
+  uint32_t epoch=1,generation=1;
+  uint8_t hz=20;
+  bool enabled=false,filtered=true,reference=false;
+  bool pending=false;
+  uint32_t sampleMs=0;
+  uint16_t sequence=0;
+  int16_t sample[6]={};
+  uint32_t selected=0,attempts=0,skipped=0,clip=0;
+  uint16_t maxAge=0;
+};
+AxesMode axesMode;
+struct AxesConfig {uint32_t epoch,generation;uint8_t hz;bool enabled,filtered,reference;};
+AxesConfig axesConfig(){
+  portENTER_CRITICAL(&axesMux);
+  AxesConfig c={axesMode.epoch,axesMode.generation,axesMode.hz,axesMode.enabled,axesMode.filtered,axesMode.reference};
+  portEXIT_CRITICAL(&axesMux);
+  return c;
+}
+void resetAxesLocked(){
+  ++axesMode.generation;
+  axesMode.pending=false;
+  axesMode.sequence=0;
+  axesMode.selected=axesMode.attempts=axesMode.skipped=axesMode.clip=0;
+  axesMode.maxAge=0;
+}
+void axesConnection(bool connected){
+  portENTER_CRITICAL(&axesMux);
+  bleConnected=connected;
+  if(++axesMode.epoch==0)++axesMode.epoch;
+  axesMode.enabled=false;axesMode.hz=20;axesMode.filtered=true;axesMode.reference=false;
+  resetAxesLocked();
+  portEXIT_CRITICAL(&axesMux);
+}
+BiofitRate::Filter axesFilter;
+BiofitRate::Scheduler axesSchedule;
+uint32_t axesDspGeneration=0,axesLastUs=0;
+uint16_t axesRest=0;
+bool axesDspValid=false;
+void publishFastAxes(const LiveData &d,uint32_t us,bool valid){
+  const AxesConfig c=axesConfig();
+  if(!c.enabled||c.hz==20||!valid){
+    axesDspValid=false;axesFilter.Reset();axesSchedule.Reset();
+    portENTER_CRITICAL(&axesMux);
+    if(axesMode.generation==c.generation && axesMode.pending){
+      ++axesMode.skipped;axesMode.pending=false;
+    }
+    portEXIT_CRITICAL(&axesMux);
+    return;
+  }
+  const bool restart=!axesDspValid||axesDspGeneration!=c.generation;
+  const bool gap=!restart&&(uint32_t)(us-axesLastUs)>20000u;
+  if(restart){axesFilter.Reset();axesSchedule.Reset();}
+  if(gap||axesRest!=d.restCount)axesFilter.Reset();
+  axesDspGeneration=c.generation;axesDspValid=true;axesLastUs=us;axesRest=d.restCount;
+  const int16_t in[6]={d.bodyAxMg,d.bodyAyMg,d.bodyAzMg,d.bodyGxX10,d.bodyGyX10,d.bodyGzX10};
+  int16_t out[6];
+  if(c.filtered)axesFilter.Push(c.hz,in,out);
+  else for(int k=0;k<6;++k)out[k]=in[k];
+  const uint32_t slots=axesSchedule.Due(us,c.hz);
+  // Diagnostic only: near nominal full-scale in CHIP axes, not projected axes.
+  const bool clip=abs((int)d.rawAxMg)>=7950||abs((int)d.rawAyMg)>=7950||abs((int)d.rawAzMg)>=7950||
+    abs((int)d.rawGxX10)>=5100||abs((int)d.rawGyX10)>=5100||abs((int)d.rawGzX10)>=5100;
+  if(!slots&&!clip)return;
+  portENTER_CRITICAL(&axesMux);
+  if(axesMode.generation==c.generation&&axesMode.enabled){
+    if(clip)++axesMode.clip;
+    if(slots){
+      axesMode.selected+=slots;
+      axesMode.skipped+=slots-1;
+      if(axesMode.pending)++axesMode.skipped;
+      axesMode.sequence=(uint16_t)(axesMode.sequence+slots);
+      axesMode.sampleMs=d.ms;
+      for(int k=0;k<6;++k)axesMode.sample[k]=out[k];
+      axesMode.pending=true;
+    }
+  }
+  portEXIT_CRITICAL(&axesMux);
+}
+
 BLECharacteristic *chrEvents = nullptr, *chrStatus = nullptr;
-BLECharacteristic *chrConfig = nullptr, *chrRaw = nullptr, *chrAxes = nullptr;
+BLECharacteristic *chrConfig = nullptr, *chrRaw = nullptr, *chrAxes = nullptr, *chrAxesRef = nullptr;
+BLE2902 *axesCccd=nullptr,*axesRefCccd=nullptr;
 BLEServer *bleServer = nullptr;
 BLECharacteristic *chrTransport = nullptr;
 BLE2902 *eventsCccd = nullptr;
@@ -397,8 +482,8 @@ void pushEvent(uint8_t type, uint32_t timestamp, float gyroDps, float upG, uint8
 }
 
 class BiofitServerCallbacks : public BLEServerCallbacks {
-  void onConnect(BLEServer*) override { bleConnected = true; }
-  void onDisconnect(BLEServer*) override { bleConnected = false; }
+  void onConnect(BLEServer*) override { axesConnection(true); }
+  void onDisconnect(BLEServer*) override { axesConnection(false); }
 };
 class ConfigWriteCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *p) override {
@@ -407,6 +492,7 @@ class ConfigWriteCallbacks : public BLECharacteristicCallbacks {
     if (!s.length()) return;
     CommandPacket c = {};
     s.toCharArray(c.text, sizeof(c.text));
+    c.connectionEpoch=axesConfig().epoch;
     if (commandQueue != nullptr) xQueueSend(commandQueue, &c, 0);
   }
 };
@@ -414,7 +500,7 @@ void startBLE() {
   BLEDevice::init(TRACKER_NAME);
   bleServer = BLEDevice::createServer();
   bleServer->setCallbacks(new BiofitServerCallbacks());
-  BLEService *svc = bleServer->createService(BLEUUID(UUID_SERVICE), 32); // seis caracteristicas + CCCD
+  BLEService *svc = bleServer->createService(BLEUUID(UUID_SERVICE), 40); // siete caracteristicas + CCCD
   chrEvents = svc->createCharacteristic(UUID_EVENTS,
     BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ);
   chrStatus = svc->createCharacteristic(UUID_STATUS,
@@ -432,7 +518,11 @@ void startBLE() {
   chrStatus->addDescriptor(new BLE2902());
   chrConfig->addDescriptor(new BLE2902());
   chrRaw->addDescriptor(new BLE2902());
-  chrAxes->addDescriptor(new BLE2902());
+  axesCccd=new BLE2902(); chrAxes->addDescriptor(axesCccd);
+  chrAxes->setCallbacks(new TransportCallbacks());
+  chrAxesRef=svc->createCharacteristic(UUID_AXREF,BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ);
+  axesRefCccd=new BLE2902(); chrAxesRef->addDescriptor(axesRefCccd);
+  chrAxesRef->setCallbacks(new TransportCallbacks());
   chrConfig->setCallbacks(new ConfigWriteCallbacks());
   chrTransport = svc->createCharacteristic(UUID_TRANSPORT,
     BLECharacteristic::PROPERTY_NOTIFY | BLECharacteristic::PROPERTY_READ);
@@ -445,6 +535,7 @@ void startBLE() {
   chrStatus->setValue(emptyS, sizeof(emptyS));
   chrRaw->setValue(emptyS, sizeof(emptyS));
   chrAxes->setValue(emptyS, sizeof(emptyS));
+  chrAxesRef->setValue(emptyS,sizeof(emptyS));
   chrConfig->setValue("BIOFIT,V2");
   svc->start();
   BLEAdvertising *adv = BLEDevice::getAdvertising();
@@ -942,6 +1033,7 @@ void processSample(const ImuSample &s, float dt) {
     d.restRejected=(uint16_t)min(restRejectedWindows,(uint32_t)65535);
     d.upBlockReason=upBlockReason; d.autoEnabled=autoRestEnabled?1:0;
     setLive(d);
+    publishFastAxes(d,s.us,false);
     return;
   }
   axisCaptureStep(s);
@@ -1137,6 +1229,7 @@ void processSample(const ImuSample &s, float dt) {
   d.restRejected=(uint16_t)min(restRejectedWindows,(uint32_t)65535);
   d.upBlockReason=upBlockReason; d.autoEnabled=autoRestEnabled?1:0;
   setLive(d);
+  publishFastAxes(d,s.us,(d.flags&0x24)==0x24 && !(d.flags&0x10));
   // Pull-only trace: bounded critical section, no BLE, Serial or NVS in capture.
   portENTER_CRITICAL(&dataMux);
   if(diagnosticTrace.state==1||autoTrace.armed){
@@ -1347,7 +1440,7 @@ void runDiagnosticCommand(const String &command) {
   replyConfig("ERR,D,CMD");
 }
 
-void runCommand(String command) {
+void runCommand(String command, uint32_t connectionEpoch) {
   command.trim(); command.toUpperCase();
   if (command.length()==0) return;
   if (command.startsWith("D,")) {runDiagnosticCommand(command);return;}
@@ -1436,9 +1529,48 @@ void runCommand(String command) {
     if (!axisReady && t!=6) { replyConfig("ERR,AXIS"); return; }
     pendingTest=t; replyConfig("OK,TEST,"+mode); return;
   }
-  if (command=="AXSTREAM,1" || command=="AXSTREAM,0") {
-    streamAxes=command.endsWith("1");
-    replyConfig(streamAxes?"OK,AXSTREAM,1":"OK,AXSTREAM,0"); return;
+  if(command=="AXCAP"){replyConfig("AXCAP,300,20,50,100");return;}
+  if(command=="AXRATE"||command=="AXFILTER"||command=="AXREF"||command=="AXSTREAM"){
+    const AxesConfig ac=axesConfig();
+    if(command=="AXRATE")replyConfig("AXRATE,"+String(ac.hz));
+    else if(command=="AXFILTER")replyConfig(ac.filtered?"AXFILTER,1":"AXFILTER,0");
+    else if(command=="AXREF")replyConfig(ac.reference?"AXREF,1":"AXREF,0");
+    else replyConfig(ac.enabled?"AXSTREAM,1":"AXSTREAM,0");
+    return;
+  }
+  if(command.startsWith("AXRATE,")||command.startsWith("AXFILTER,")||
+     command.startsWith("AXREF,")||command.startsWith("AXSTREAM,")){
+    const bool rate=command.startsWith("AXRATE,");
+    const bool filter=command.startsWith("AXFILTER,");
+    const bool ref=command.startsWith("AXREF,");
+    const String arg=command.substring(command.indexOf(',')+1);
+    const int value=arg.toInt();
+    if(arg!=String(value)||!(rate?BiofitRate::ValidRate(value):(value==0||value==1))){
+      replyConfig("ERR,AX,VALUE");return;
+    }
+    bool stale=false,busy=false,invalid=false;
+    portENTER_CRITICAL(&axesMux);
+    stale=connectionEpoch!=0&&connectionEpoch!=axesMode.epoch;
+    if(!stale){
+      busy=(rate||filter||ref)&&axesMode.enabled;
+      invalid=ref&&value==1&&axesMode.hz==20;
+      if(!busy&&!invalid){
+        if(rate){
+          if(axesMode.hz!=value){axesMode.hz=(uint8_t)value;if(value==20)axesMode.reference=false;resetAxesLocked();}
+        }else if(filter){
+          if(axesMode.filtered!=(value!=0)){axesMode.filtered=value!=0;resetAxesLocked();}
+        }else if(ref){
+          if(axesMode.reference!=(value!=0)){axesMode.reference=value!=0;resetAxesLocked();}
+        }else if(axesMode.enabled!=(value!=0)){
+          axesMode.enabled=value!=0;resetAxesLocked();
+        }
+      }
+    }
+    portEXIT_CRITICAL(&axesMux);
+    if(stale)return;
+    if(busy){replyConfig("ERR,AX,STOP");return;}
+    if(invalid){replyConfig("ERR,AXREF,RATE");return;}
+    replyConfig("OK,"+command);return;
   }
   if (command=="SAVE") { saveConfig(); replyConfig("OK,SAVE"); return; }
   if (command=="DEFAULT") {
@@ -1516,7 +1648,7 @@ void drawStaticScreen() {
   lcd->setTextColor(C_WHITE); lcd->setTextSize(2);
   lcd->setCursor(10,5); lcd->print("BIOFIT GAME");
   lcd->setTextSize(1); lcd->setCursor(10,27);
-  lcd->print(TRACKER_LABEL); lcd->print("  v2.3.0 EXP");
+  lcd->print(TRACKER_LABEL); lcd->print("  VERSION 3.0");
   lcd->drawFastHLine(0,130,320,C_BLUE);
 }
 void drawDynamicScreen() {
@@ -1524,6 +1656,7 @@ void drawDynamicScreen() {
   static uint32_t oldMoves=0xFFFFFFFF, oldUps=0xFFFFFFFF;
   static uint8_t oldFlags=255;
   static uint16_t oldHz=0xFFFF;
+  static int oldAxes=-1;
   static bool oldBle=true;
   static uint32_t oldAutoCount=0xFFFFFFFF;
   const LiveData d=liveSnapshot();
@@ -1556,12 +1689,14 @@ void drawDynamicScreen() {
   if (d.flags&0x20) lcd->printf("aX:%+.2f aY:%+.2f aZ:%+.2f g",
       d.bodyAxMg/1000.0f,d.bodyAyMg/1000.0f,d.bodyAzMg/1000.0f);
   else lcd->print("XYZ: SIN CALIBRAR | Z estimada");
-  if (oldBle!=bleConnected || oldHz!=d.imuHz || oldAutoCount!=autoRestCount) {
+  const AxesConfig ac=axesConfig();
+  const int axesHz=ac.enabled?ac.hz:0;
+  if (oldBle!=bleConnected || oldHz!=d.imuHz || oldAutoCount!=autoRestCount || oldAxes!=axesHz) {
     lcd->fillRect(8,141,303,17,C_BG);
     lcd->setTextSize(1); lcd->setTextColor(C_GRAY);
-    lcd->setCursor(8,142); lcd->printf("BLE:%s IMU:%uHz AR:%lu",
-      bleConnected?"OK":"ESP", (unsigned)d.imuHz,(unsigned long)autoRestCount);
-    oldBle=bleConnected; oldHz=d.imuHz; oldAutoCount=autoRestCount;
+    lcd->setCursor(8,142); lcd->printf("BLE:%s IMU:%uHz AX:%dHz AR:%lu",
+      bleConnected?"OK":"ESP", (unsigned)d.imuHz,axesHz,(unsigned long)autoRestCount);
+    oldBle=bleConnected; oldHz=d.imuHz; oldAutoCount=autoRestCount; oldAxes=axesHz;
   }
   static bool labelsDrawn=false;
   if (!labelsDrawn) {
@@ -1583,7 +1718,7 @@ void setup() {
   // ninguna linea de texto no numerico contamina las curvas.
   loadConfig();
   loadSavedAxisMap();
-  if (!serialPlotMode) Serial.printf("\nBIOFIT GAME v2.3.1 XYZ+PLOT | ID=%d | %s\n", TRACKER_ID, TRACKER_NAME);
+  if (!serialPlotMode) Serial.printf("\nBIOFIT GAME v3.0 XYZ+MULTIRATE+PLOT | ID=%d | %s\n", TRACKER_ID, TRACKER_NAME);
   if (!serialPlotMode) Serial.println("MOV es movimiento estimado. UP es candidato, NO altura/salto confirmado.");
 
   eventQueue=xQueueCreate(32,sizeof(EventPacket));
@@ -1646,14 +1781,15 @@ void loop() {
   CommandPacket c;
   uint8_t commands=0;
   while (commands<4 && xQueueReceive(commandQueue,&c,0)==pdTRUE) {
-    runCommand(String(c.text)); ++commands;
+    if(c.connectionEpoch==axesConfig().epoch)runCommand(String(c.text),c.connectionEpoch);
+    ++commands;
   }
   while (Serial.available()) {
     char ch=(char)Serial.read();
     if (ch=='\r' || ch=='\n') {
       if (serialPos) {
         serialBuffer[serialPos]='\0';
-        runCommand(String(serialBuffer));
+        runCommand(String(serialBuffer),0);
         serialPos=0;
       }
     } else if (serialPos<sizeof(serialBuffer)-1) serialBuffer[serialPos++]=ch;
@@ -1747,7 +1883,8 @@ void transportTask(void*) {
     chrRaw->setValue(p,sizeof(p));
     if (connected) timedNotify(chrRaw);
   }
-  if (streamAxes && (uint32_t)(now-lastAxes)>=AXES_EVERY_MS) {
+  const AxesConfig ac=axesConfig();
+  if (ac.enabled && ac.hz==20 && (uint32_t)(now-lastAxes)>=AXES_EVERY_MS) {
     lastAxes=now;
     uint8_t p[20]={};
     p[0]=2; p[1]=TRACKER_ID; put16(p+2,++axisSeq);
@@ -1757,6 +1894,43 @@ void transportTask(void*) {
     put16(p+16,(uint16_t)d.bodyGyX10); put16(p+18,(uint16_t)d.bodyGzX10);
     chrAxes->setValue(p,sizeof(p));
     if (connected && (d.flags&0x20)) timedNotify(chrAxes);
+  }
+  // High-rate branch: latest acquired sample only; EVENT remains first.
+  // Sequence gaps expose skipped slots/overwrites instead of concealing them.
+  if(connected && ac.enabled && ac.hz>20 && axesCccd && axesCccd->getNotifications()){
+    uint8_t p[20]={2,TRACKER_ID};
+    bool send=false;
+    const uint32_t txNow=millis();
+    portENTER_CRITICAL(&axesMux);
+    if(axesMode.generation==ac.generation&&axesMode.pending){
+      const uint32_t age=txNow-axesMode.sampleMs;
+      if(age<=30u && (d.flags&0x24)==0x24 && !(d.flags&0x10)){
+        put16(p+2,axesMode.sequence);put32(p+4,axesMode.sampleMs);
+        for(int k=0;k<6;++k)put16(p+8+2*k,(uint16_t)axesMode.sample[k]);
+        if(age>axesMode.maxAge)axesMode.maxAge=(uint16_t)age;
+        ++axesMode.attempts;send=true;
+      }else ++axesMode.skipped;
+      axesMode.pending=false;
+    }
+    portEXIT_CRITICAL(&axesMux);
+    if(send && bleConnected && axesConfig().generation==ac.generation){
+      chrAxes->setValue(p,sizeof(p));timedNotify(chrAxes);
+    }
+  }
+  // Explicit opt-in legacy reference at 20 Hz. Independent UUID/sequence.
+  // This is a simultaneous snapshot reference, not a bit-for-bit replay.
+  static uint32_t lastRef=0,lastRefSample=0,refGeneration=0;
+  static uint16_t refSeq=0;
+  static bool refHasSample=false;
+  if(refGeneration!=ac.generation){refGeneration=ac.generation;refSeq=0;refHasSample=false;lastRef=now;}
+  if(connected&&ac.enabled&&ac.hz>20&&ac.reference&&axesRefCccd&&axesRefCccd->getNotifications()&&
+     (uint32_t)(now-lastRef)>=50u&&(d.flags&0x24)==0x24&&!(d.flags&0x10)&&
+     (uint32_t)(millis()-d.ms)<=30u&&(!refHasSample||lastRefSample!=d.ms)){
+    lastRef=now;lastRefSample=d.ms;refHasSample=true;
+    uint8_t p[20]={2,TRACKER_ID};put16(p+2,++refSeq);put32(p+4,d.ms);
+    const int16_t v[6]={d.bodyAxMg,d.bodyAyMg,d.bodyAzMg,d.bodyGxX10,d.bodyGyX10,d.bodyGzX10};
+    for(int k=0;k<6;++k)put16(p+8+2*k,(uint16_t)v[k]);
+    if(bleConnected&&axesConfig().generation==ac.generation){chrAxesRef->setValue(p,sizeof(p));timedNotify(chrAxesRef);}
   }
   // Optional RAW session diagnostic: +5Hz x20 bytes per tracker, separate V3.
   static uint32_t lastLiftDiag=0;
@@ -1799,6 +1973,21 @@ void transportTask(void*) {
     }
     chrTransport->setValue(q,sizeof(q)); timedNotify(chrTransport);
     page=page==3?1:page+1;
+    // V4 AXES telemetry only while explicitly streaming at high rate.
+    // Counts modulo 65536, attempts not deliveries. Existing pages untouched.
+    if(ac.enabled&&ac.hz>20){
+      uint8_t a[20]={4,TRACKER_ID,ac.hz,(uint8_t)(1|(ac.filtered?2:0)|(ac.reference?4:0))};
+      put32(a+4,millis());
+      portENTER_CRITICAL(&axesMux);
+      const bool same=axesMode.generation==ac.generation;
+      if(same){
+        put16(a+8,(uint16_t)axesMode.selected);put16(a+10,(uint16_t)axesMode.attempts);
+        put16(a+12,(uint16_t)axesMode.skipped);put16(a+14,axesMode.maxAge);
+        put16(a+16,d.imuHz);put16(a+18,(uint16_t)axesMode.clip);
+      }
+      portEXIT_CRITICAL(&axesMux);
+      if(same&&bleConnected){chrTransport->setValue(a,sizeof(a));timedNotify(chrTransport);}
+    }
   }
     vTaskDelay(pdMS_TO_TICKS(2));
   }
