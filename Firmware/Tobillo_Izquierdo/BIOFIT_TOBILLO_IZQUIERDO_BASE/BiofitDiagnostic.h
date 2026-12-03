@@ -6,7 +6,7 @@
 // Experimental RAM-only options. Zero preserves v229 control and event format.
 namespace BiofitDiag {
 enum : uint8_t { AlignThreshold=1, SupervisedRearm=2, AdaptiveGravity=4, IsolateLiftTx=8, All=15 };
-constexpr uint16_t Version=231;
+constexpr uint16_t Version=300;
 constexpr uint32_t SettleMs=250, RequestTimeoutMs=10000;
 inline bool ValidMask(uint32_t mask) { return mask<=All; }
 inline float EmissionFloor(float configured,uint8_t mask) {
