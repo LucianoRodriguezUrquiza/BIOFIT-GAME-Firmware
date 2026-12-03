@@ -373,6 +373,7 @@ struct AxesMode {
 };
 AxesMode axesMode;
 struct AxesConfig {uint32_t epoch,generation;uint8_t hz;bool enabled,filtered,reference;};
+AxesConfig axesConfig();
 AxesConfig axesConfig(){
   portENTER_CRITICAL(&axesMux);
   AxesConfig c={axesMode.epoch,axesMode.generation,axesMode.hz,axesMode.enabled,axesMode.filtered,axesMode.reference};
@@ -399,6 +400,7 @@ BiofitRate::Scheduler axesSchedule;
 uint32_t axesDspGeneration=0,axesLastUs=0;
 uint16_t axesRest=0;
 bool axesDspValid=false;
+void publishFastAxes(const LiveData &d,uint32_t us,bool valid);
 void publishFastAxes(const LiveData &d,uint32_t us,bool valid){
   const AxesConfig c=axesConfig();
   if(!c.enabled||c.hz==20||!valid){
