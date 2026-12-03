@@ -1,3 +1,9 @@
+# V3.0 MultiRate experimental — FW300
+
+Rama feat/firmware-v300-multirate, basada en FW231. [Revisión 3.0, contrato AXCAP/AXRATE/AXFILTER/AXREF/AXSTREAM y relevo Unity](REVISION_V300.md). AXES 20/50/100 Hz; IIR causal experimental y referencia 20 Hz opcional. UP, LIFT, NVS, calibración, BMD y ODR conservados. LCD VERSION 3.0. DASH requiere actualización de compatibilidad de versión; Runner aún pendiente de integrar. No se promueve main. Validación física pendiente.
+
+---
+
 # V2.3.1 experimental — BMD 1.1 / GFA
 
 Rama feat/diagnostics-v231. [Contrato de bloques, PSRAM, GFA, instalación y verificación](REVISION_V231.md). No cambia detección ni calibración. Firmware común para DASH y futuros juegos; locomoción validada pendiente. Main permanece V2.2.9.
