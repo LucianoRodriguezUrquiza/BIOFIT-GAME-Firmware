@@ -33,7 +33,7 @@ void pushEvent(uint8_t,uint32_t,float,float,uint8_t);
 '''
 pre+=section('struct RuntimeConfig {','// Prototipos explicitos')+function('defaults')+function('validConfig')+'\nRuntimeConfig cfg;RuntimeConfig configSnapshot(){return cfg;}\n'
 pre+=section('struct ImuSample {','// Prototipos explicitos para evitar')
-pre+=section('struct LiveData {','LiveData liveSnapshot();')+'\nLiveData live={};LiveData liveSnapshot(){return live;}void setLive(const LiveData &d){live=d;}\n'
+pre+=section('struct LiveData {','LiveData liveSnapshot();')+'\nLiveData live={};LiveData liveSnapshot(){return live;}void setLive(const LiveData &d,bool=true){live=d;}\n'
 # AXES transport is outside this legacy detector-only replay; tested separately.
 pre+='\nvoid publishFastAxes(const LiveData&,uint32_t,bool){}\n'
 for n in ['length3','unit3','toI16']:pre+=function(n)+'\n'
