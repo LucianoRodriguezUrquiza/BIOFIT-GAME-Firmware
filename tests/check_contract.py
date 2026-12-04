@@ -91,3 +91,6 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run(['g++','-std=c++17','-Wall','-Wextra','-Werror',str(root/'tests/host/axes_rate.cpp'),'-o',exe],check=True)
     subprocess.run([exe],check=True)
 print('PASS: FW231 detector exact source identity, FW300 AXES contract and DSP host checks')
+
+import sys
+subprocess.run([sys.executable,str(root/'tests/host/transport_interleavings.py')],check=True)
