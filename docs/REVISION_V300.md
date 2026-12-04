@@ -1,5 +1,25 @@
 # BIOFIT GAME — Firmware 3.0 (FW300) MultiRate
 
+## Actualización 03/12/2026 — FW300 AXREV1 (auditoría independiente Astra)
+
+Se integra el candidato exacto de la auditoría `BIOFIT_GAME_FW300_AUDITORIA_Y_OPTIMIZACION.zip`, basado en 27900470546c6b1085c840c23e7401b22e212b96. Los hashes Git de los .ino coinciden con el candidato entregado: izquierdo 20edf713d32593f4fa244e327993701122adbea9, derecho 0fdadbb964959bf1c1c536416355def588a303c0. Cuatro headers sin modificaciones; mismo código excepto TRACKER_ID. LCD **VERSION 3.0**, versión BLE 300. Se conserva FW231 y el FW300 original en historial.
+
+### Correcciones
+- Se etiqueta el origen de EVENT antes de leer IMU, se comprueba época al transmitir; descarta eventos offline/anteriores. Una notificación admitida por el stack todavía puede llegar después de cambiar enlace: Unity debe invalidar callbacks anteriores.
+- Se marca generación de cada instantánea anatómica; se rechazan datos anteriores, duplicados, obsoletos o procedentes de CAL sin cálculo XYZ nuevo. AXES20 y AXREF requieren CCCD. AXES alta tasa calcula edad bajo lock tras seleccionar mailbox.
+- Al cambiar enlace se apaga RAW además de AXES/AXREF, se recuperan anuncios, se evita texto CONFIG truncado y se cuentan comandos rechazados. Se asocia descarga D,B y respuesta CONFIG a época. No se promete atomicidad de una orden ya en ejecución al desconectar.
+- Se recupera planificador tras pausas prolongadas; se verifica creación de tarea IMU; se posponen notificaciones secundarias ante EVENT pendiente. No es garantía de prioridad en el aire.
+- `AXREV` devuelve `AXREV,300,1`. `AXERR` devuelve `XE,cccc,eeee` (hex U16 modular desde arranque: comandos rechazados, eventos de época inválida/offline).
+- Se mantienen los coeficientes elípticos, ODR nominal, escala, calibración, NVS, BMD, UP/LIFT y formatos EVENT/STATUS/RAW. Sólo se añade metadato interno de época a pushEvent y marca de frescura a processSample. Verificar por código y pruebas.
+
+### Evidencia y límites
+Astra reportó compilación de ambos sketches para ESP32-S3 con configuración 16 MB/OPI y equivalencia de 33.510 muestras sintéticas por perfil: BMD7 160 UP/160 LIFT y BMD15 160 UP/0 LIFT, con huellas iguales a FW231. Reejecutamos localmente sus diez intercalados con GATT/reloj simulados, todos correctos; se añade la regresión al CI del repositorio. No se afirma validación radio, consumo ni precisión biomecánica física. Para uso real comprobar ambos AXREV,300,1, tasa medida y frescura; adaptar APK antes de juego. DASH BMD15/AXES OFF, Runner BMD7/20 Hz inicialmente, 50/100 y antialias/AXREF como experimentos. No cambiar detector ni rangos del chip hasta tener trazas físicas. Ver [PROTOCOLO de la revisión](REVISION_V300.md). 
+
+Las secciones siguientes describen el contrato base FW300; la revisión anterior prevalece en los puntos corregidos.
+
+---
+
+
 **Estado:** candidato experimental basado exactamente en FW231 (58372c5927c75792395a68606ff9f40fd061fc5b). Los dos sketches son completos; sólo difieren en TRACKER_ID. No se modifica main ni se fusiona la rama experimental. No se ha cargado en dispositivos. La validación física sigue pendiente.
 
 ## Decisión técnica y alcance
