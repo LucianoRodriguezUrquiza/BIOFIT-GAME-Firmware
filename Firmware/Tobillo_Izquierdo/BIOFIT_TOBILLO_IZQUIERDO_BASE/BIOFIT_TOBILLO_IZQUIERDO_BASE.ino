@@ -301,7 +301,10 @@ void unit3(float v[3]) {
 float max3(float a, float b, float c) { return fmaxf(a, fmaxf(b,c)); }
 
 // ================== ESTADOS COMPARTIDOS / PAQUETES ====================
+// Only the IMU task writes these sample-origin fields.
+uint32_t acquiredEpoch=0, acquiredGeneration=0;
 struct LiveData {
+  uint32_t sourceGeneration;
   uint32_t ms;
   int16_t rawAxMg, rawAyMg, rawAzMg;
   int16_t rawGxX10, rawGyX10, rawGzX10;
@@ -322,6 +325,7 @@ struct LiveData {
 };
 LiveData liveSnapshot();
 void setLive(const LiveData &next);
+void setLive(const LiveData &next, bool freshBody);
 // flags: bit0 MOV, bit1 UP reciente, bit2 calibrado, bit3 IMU OK, bit4 CAL activo
 LiveData live = {};
 LiveData liveSnapshot() {
@@ -331,9 +335,11 @@ LiveData liveSnapshot() {
   portEXIT_CRITICAL(&dataMux);
   return copy;
 }
-void setLive(const LiveData &next) {
+void setLive(const LiveData &next) { setLive(next,true); }
+void setLive(const LiveData &next, bool freshBody) {
   portENTER_CRITICAL(&dataMux);
   live = next;
+  live.sourceGeneration=freshBody ? acquiredGeneration : 0;
   portEXIT_CRITICAL(&dataMux);
 }
 
@@ -349,7 +355,7 @@ static void put32(uint8_t *p, uint32_t v) {
   for (int i=0; i<4; ++i) p[i] = (uint8_t)(v >> (i*8));
 }
 
-struct EventPacket { uint8_t b[16]; uint32_t queuedMs; };
+struct EventPacket { uint8_t b[16]; uint32_t queuedMs, connectionEpoch; };
 struct CommandPacket { char text[64]; uint32_t connectionEpoch; };
 QueueHandle_t eventQueue = nullptr, commandQueue = nullptr;
 volatile uint32_t droppedEvents = 0;
@@ -372,16 +378,27 @@ struct AxesMode {
   uint16_t maxAge=0;
 };
 AxesMode axesMode;
-struct AxesConfig {uint32_t epoch,generation;uint8_t hz;bool enabled,filtered,reference;};
+bool restartAdvertising=false;
+uint16_t rejectedCommands=0, staleEvents=0;
+struct AxesConfig {uint32_t epoch,generation;uint8_t hz;bool enabled,filtered,reference,connected;};
+AxesConfig acquiredConfig{}; // single writer and reader: imuTask
 AxesConfig axesConfig();
 AxesConfig axesConfig(){
   portENTER_CRITICAL(&axesMux);
-  AxesConfig c={axesMode.epoch,axesMode.generation,axesMode.hz,axesMode.enabled,axesMode.filtered,axesMode.reference};
+  AxesConfig c={axesMode.epoch,axesMode.generation,axesMode.hz,axesMode.enabled,axesMode.filtered,axesMode.reference,bleConnected};
   portEXIT_CRITICAL(&axesMux);
   return c;
 }
+bool linkMatches(uint32_t epoch){
+  const AxesConfig c=axesConfig();
+  return c.connected && (!epoch || c.epoch==epoch);
+}
+bool axesMatch(uint32_t generation){
+  const AxesConfig c=axesConfig();
+  return c.connected && c.enabled && c.generation==generation;
+}
 void resetAxesLocked(){
-  ++axesMode.generation;
+  if(++axesMode.generation==0)++axesMode.generation;
   axesMode.pending=false;
   axesMode.sequence=0;
   axesMode.selected=axesMode.attempts=axesMode.skipped=axesMode.clip=0;
@@ -390,6 +407,8 @@ void resetAxesLocked(){
 void axesConnection(bool connected){
   portENTER_CRITICAL(&axesMux);
   bleConnected=connected;
+  streamRaw=false;
+  if(!connected)restartAdvertising=true;
   if(++axesMode.epoch==0)++axesMode.epoch;
   axesMode.enabled=false;axesMode.hz=20;axesMode.filtered=true;axesMode.reference=false;
   resetAxesLocked();
@@ -399,11 +418,13 @@ BiofitRate::Filter axesFilter;
 BiofitRate::Scheduler axesSchedule;
 uint32_t axesDspGeneration=0,axesLastUs=0;
 uint16_t axesRest=0;
+uint32_t axesLastMs=0;
 bool axesDspValid=false;
 void publishFastAxes(const LiveData &d,uint32_t us,bool valid);
 void publishFastAxes(const LiveData &d,uint32_t us,bool valid){
-  const AxesConfig c=axesConfig();
-  if(!c.enabled||c.hz==20||!valid){
+  const AxesConfig c=acquiredConfig;
+  if(!c.enabled||c.hz==20){axesDspValid=false;return;}
+  if(!valid){
     axesDspValid=false;axesFilter.Reset();axesSchedule.Reset();
     portENTER_CRITICAL(&axesMux);
     if(axesMode.generation==c.generation && axesMode.pending){
@@ -414,7 +435,8 @@ void publishFastAxes(const LiveData &d,uint32_t us,bool valid){
   }
   const bool restart=!axesDspValid||axesDspGeneration!=c.generation;
   const bool gap=!restart&&(uint32_t)(us-axesLastUs)>20000u;
-  if(restart){axesFilter.Reset();axesSchedule.Reset();}
+  if(restart || (uint32_t)(d.ms-axesLastMs)>=1800000u){axesFilter.Reset();axesSchedule.Reset();}
+  axesLastMs=d.ms;
   if(gap||axesRest!=d.restCount)axesFilter.Reset();
   axesDspGeneration=c.generation;axesDspValid=true;axesLastUs=us;axesRest=d.restCount;
   const int16_t in[6]={d.bodyAxMg,d.bodyAyMg,d.bodyAzMg,d.bodyGxX10,d.bodyGyX10,d.bodyGzX10};
@@ -472,6 +494,7 @@ uint16_t eventSeq = 0, statusSeq = 0, rawSeq = 0, axisSeq = 0;
 void pushEvent(uint8_t type, uint32_t timestamp, float gyroDps, float upG, uint8_t flags) {
   EventPacket p = {};
   p.queuedMs = millis();
+  p.connectionEpoch = acquiredEpoch;
   p.b[0] = 2; p.b[1] = TRACKER_ID; p.b[2] = type; p.b[3] = flags;
   put16(p.b+4, ++eventSeq);
   put32(p.b+6, timestamp);
@@ -492,10 +515,15 @@ class ConfigWriteCallbacks : public BLECharacteristicCallbacks {
     String s = p->getValue();
     s.trim();
     if (!s.length()) return;
+    if(s.length()>=sizeof(CommandPacket::text)){
+      portENTER_CRITICAL(&axesMux);++rejectedCommands;portEXIT_CRITICAL(&axesMux);return;
+    }
     CommandPacket c = {};
     s.toCharArray(c.text, sizeof(c.text));
     c.connectionEpoch=axesConfig().epoch;
-    if (commandQueue != nullptr) xQueueSend(commandQueue, &c, 0);
+    if(!commandQueue || xQueueSend(commandQueue,&c,0)!=pdTRUE){
+      portENTER_CRITICAL(&axesMux);++rejectedCommands;portEXIT_CRITICAL(&axesMux);
+    }
   }
 };
 void startBLE() {
@@ -1034,7 +1062,7 @@ void processSample(const ImuSample &s, float dt) {
     d.blockedSamples=(uint16_t)min(blockedUpSamples,(uint32_t)65535);
     d.restRejected=(uint16_t)min(restRejectedWindows,(uint32_t)65535);
     d.upBlockReason=upBlockReason; d.autoEnabled=autoRestEnabled?1:0;
-    setLive(d);
+    setLive(d,false); // calibration branch did not calculate anatomical components
     publishFastAxes(d,s.us,false);
     return;
   }
@@ -1266,6 +1294,9 @@ void imuTask(void*) {
   for (;;) {
     // DRDY del QMI8658, con polling de respaldo si no hay interrupcion.
     ulTaskNotifyTake(pdTRUE,pdMS_TO_TICKS(3));
+    acquiredConfig=axesConfig();
+    acquiredEpoch=acquiredConfig.connected ? acquiredConfig.epoch : 0;
+    acquiredGeneration=acquiredConfig.generation;
     if (!readSample(s)) continue;
     ++imuSamples;
     const uint32_t ms=s.ms;
@@ -1296,9 +1327,10 @@ void imuTask(void*) {
 // SET,MOV_ON_DPS,24   GET,MOV_ON_DPS   GET   SAVE   DEFAULT
 // CAL  STREAM,1   LOG,1   PING,15
 // Las confirmaciones no exceden 20 bytes (MTU BLE predeterminado).
+uint32_t commandOwnerEpoch=0; // loop only, zero for USB
 void replyConfig(const String &msg) {
   if (!serialPlotMode) Serial.print("CFG: "); if (!serialPlotMode) Serial.println(msg);
-  if (chrConfig) {
+  if (chrConfig && linkMatches(commandOwnerEpoch)) {
     chrConfig->setValue(msg);
     if (bleConnected) chrConfig->notify();
   }
@@ -1318,11 +1350,12 @@ String configValue(const RuntimeConfig &c, const String &key) {
   return "";
 }
 // CONFIG block transfer is serviced in loop, never from processSample or BLE callback.
-struct TraceBlockTx { uint16_t gen=0,start=0;uint8_t count=0,next=0;uint32_t crc=0xffffffffu,last=0;bool active=false; };
+struct TraceBlockTx { uint32_t ownerEpoch=0; uint16_t gen=0,start=0;uint8_t count=0,next=0;uint32_t crc=0xffffffffu,last=0;bool active=false; };
 TraceBlockTx traceTx;
 void pumpTraceBlock(uint32_t now) {
   // No diagnostic transfer may compete with automatic acquisition.
-  if(!bleConnected||autoTrace.armed){traceTx.active=false;return;}
+  if(!traceTx.active)return;
+  if(!linkMatches(traceTx.ownerEpoch)||autoTrace.armed){traceTx.active=false;return;}
   if(!traceTx.active||uint32_t(now-traceTx.last)<6u)return;
   traceTx.last=now;
   uint8_t bytes[20];
@@ -1340,7 +1373,7 @@ void pumpTraceBlock(uint32_t now) {
     }
     traceTx.crc=BiofitDiag::CrcUpdate(traceTx.crc,bytes,20);++traceTx.next;
   }
-  if(chrConfig){chrConfig->setValue(bytes,sizeof(bytes));chrConfig->notify();}
+  if(chrConfig&&linkMatches(traceTx.ownerEpoch)){chrConfig->setValue(bytes,sizeof(bytes));chrConfig->notify();}
 }
 void runDiagnosticCommand(const String &command) {
   uint16_t args[3]={};
@@ -1393,7 +1426,7 @@ void runDiagnosticCommand(const String &command) {
     portEXIT_CRITICAL(&dataMux);
     if(!ok){replyConfig("ERR,D,INDEX");return;}
     uint8_t bytes[20];BiofitDiag::EncodeSnapshot(TRACKER_ID,uint8_t(args[0]),info,bytes);
-    if(chrConfig){chrConfig->setValue(bytes,sizeof(bytes));if(bleConnected)chrConfig->notify();}
+    if(chrConfig&&linkMatches(commandOwnerEpoch)){chrConfig->setValue(bytes,sizeof(bytes));chrConfig->notify();}
     return;
   }
   if(command.startsWith("D,B,")){
@@ -1403,7 +1436,7 @@ void runDiagnosticCommand(const String &command) {
       diagnosticTrace.state==2&&args[0]==diagnosticTrace.generation&&uint32_t(args[1])+args[2]<=diagnosticTrace.count);
     portEXIT_CRITICAL(&dataMux);
     if(!ok){replyConfig("ERR,D,TRACE");return;}
-    traceTx=TraceBlockTx{};traceTx.gen=args[0];traceTx.start=args[1];traceTx.count=uint8_t(args[2]);traceTx.active=true;return;
+    traceTx=TraceBlockTx{};traceTx.ownerEpoch=commandOwnerEpoch?commandOwnerEpoch:axesConfig().epoch;traceTx.gen=args[0];traceTx.start=args[1];traceTx.count=uint8_t(args[2]);traceTx.active=true;return;
   }
   if(command=="D,C"){traceTx.active=false;replyConfig("D,C");return;}
   if(command.startsWith("D,S,")){
@@ -1436,7 +1469,7 @@ void runDiagnosticCommand(const String &command) {
     portEXIT_CRITICAL(&dataMux);
     uint8_t bytes[20];
     if(!ok||!BiofitDiag::Encode(sample,TRACKER_ID,args[0],args[1],(uint8_t)args[2],bytes)){replyConfig("ERR,D,TRACE");return;}
-    if(chrConfig){chrConfig->setValue(bytes,sizeof(bytes));if(bleConnected)chrConfig->notify();}
+    if(chrConfig&&linkMatches(commandOwnerEpoch)){chrConfig->setValue(bytes,sizeof(bytes));chrConfig->notify();}
     return;
   }
   replyConfig("ERR,D,CMD");
@@ -1531,6 +1564,13 @@ void runCommand(String command, uint32_t connectionEpoch) {
     if (!axisReady && t!=6) { replyConfig("ERR,AXIS"); return; }
     pendingTest=t; replyConfig("OK,TEST,"+mode); return;
   }
+  if(command=="AXREV"){replyConfig("AXREV,300,1");return;}
+  if(command=="AXERR"){
+    portENTER_CRITICAL(&axesMux);
+    const unsigned cmd=rejectedCommands,evt=staleEvents;
+    portEXIT_CRITICAL(&axesMux);
+    char msg[20];snprintf(msg,sizeof(msg),"XE,%04X,%04X",cmd,evt);replyConfig(msg);return;
+  }
   if(command=="AXCAP"){replyConfig("AXCAP,300,20,50,100");return;}
   if(command=="AXRATE"||command=="AXFILTER"||command=="AXREF"||command=="AXSTREAM"){
     const AxesConfig ac=axesConfig();
@@ -1596,8 +1636,13 @@ void runCommand(String command, uint32_t connectionEpoch) {
     return;
   }
   if (command=="STREAM,1" || command=="STREAM,0") {
-    streamRaw=command.endsWith("1");
-    replyConfig(streamRaw?"OK,STREAM,1":"OK,STREAM,0"); return;
+    const bool rawRequested=command.endsWith("1");
+    portENTER_CRITICAL(&axesMux);
+    const bool accept=!connectionEpoch || (bleConnected && axesMode.epoch==connectionEpoch);
+    if(accept)streamRaw=rawRequested;
+    portEXIT_CRITICAL(&axesMux);
+    if(!accept)return;
+    replyConfig(rawRequested?"OK,STREAM,1":"OK,STREAM,0"); return;
   }
   if (command=="LOG,1" || command=="LOG,0") {
     serialCsv=command.endsWith("1");
@@ -1761,7 +1806,9 @@ void setup() {
   }
   diagnosticBoot=esp_random();if(!diagnosticBoot)diagnosticBoot=1;
   startBLE();
-  xTaskCreatePinnedToCore(imuTask,"BIOFIT_IMU",8192,nullptr,5,&imuTaskHandle,1);
+  if(xTaskCreatePinnedToCore(imuTask,"BIOFIT_IMU",8192,nullptr,5,&imuTaskHandle,1)!=pdPASS){
+    Serial.println("FATAL: tarea IMU");while(true)delay(1000);
+  }
   if (xTaskCreatePinnedToCore(transportTask,"BIOFIT_BLE_TX",6144,nullptr,2,nullptr,1)!=pdPASS) {
     if (!serialPlotMode) Serial.println("FATAL: tarea BLE TX");
     while(true) delay(1000);
@@ -1774,7 +1821,7 @@ void setup() {
 }
 
 uint32_t lastStatus=0, lastRaw=0, lastAxes=0, lastScreen=0, lastPlot=0;
-uint8_t prevConnected=0;
+
 char serialBuffer[64];
 uint8_t serialPos=0;
 
@@ -1783,7 +1830,9 @@ void loop() {
   CommandPacket c;
   uint8_t commands=0;
   while (commands<4 && xQueueReceive(commandQueue,&c,0)==pdTRUE) {
-    if(c.connectionEpoch==axesConfig().epoch)runCommand(String(c.text),c.connectionEpoch);
+    commandOwnerEpoch=c.connectionEpoch;
+    if(linkMatches(c.connectionEpoch))runCommand(String(c.text),c.connectionEpoch);
+    commandOwnerEpoch=0;
     ++commands;
   }
   while (Serial.available()) {
@@ -1822,12 +1871,15 @@ void loop() {
     }
   }
   saveAxisMapInMainLoop();
-  const bool connected=bleConnected;
-  if (prevConnected && !connected) {
+  portENTER_CRITICAL(&axesMux);
+  const bool advertise=restartAdvertising && !bleConnected;
+  restartAdvertising=false;
+  portEXIT_CRITICAL(&axesMux);
+  if (advertise) {
     BLEDevice::startAdvertising();
     if (!serialPlotMode) Serial.println("BLE: desconectado, anuncios reactivados");
   }
-  prevConnected=connected;
+
 
   if ((uint32_t)(now-lastScreen)>=SCREEN_EVERY_MS) {
     lastScreen=now;
@@ -1840,7 +1892,8 @@ void transportTask(void*) {
   for (;;) {
   // Unico propietario de EVENT/STATUS/RAW/AXES/TRANSPORT. Sin LCD, NVS ni Serial.
   const uint32_t now=millis();
-  const bool connected=bleConnected;
+  const AxesConfig pass=axesConfig();
+  const bool connected=pass.connected;
   static uint32_t lastPass=0, lastTransport=0;
   if (lastPass) {
     const uint16_t gap=capped16((uint32_t)(now-lastPass));
@@ -1852,16 +1905,19 @@ void transportTask(void*) {
   EventPacket evt;
   uint8_t drained=0;
   while (drained<8 && xQueueReceive(eventQueue,&evt,0)==pdTRUE) {
-    if (connected && chrEvents && eventsCccd->getNotifications()) {
+    if(!evt.connectionEpoch || !linkMatches(evt.connectionEpoch)){
+      portENTER_CRITICAL(&axesMux);++staleEvents;portEXIT_CRITICAL(&axesMux);
+    }else if (chrEvents && eventsCccd->getNotifications()) {
       const uint16_t age=capped16((uint32_t)(millis()-evt.queuedMs));
       if (age>maxQueueAgeMs) maxQueueAgeMs=age;
       evt.b[3] |= 0x80; // V2 extension: bytes 14..15 = espera en cola firmware, ms
       put16(evt.b+14,age);
       chrEvents->setValue(evt.b,sizeof(evt.b));
-      timedNotify(chrEvents);
+      if(linkMatches(evt.connectionEpoch))timedNotify(chrEvents);
     }
     ++drained;
   }
+  if(uxQueueMessagesWaiting(eventQueue)){vTaskDelay(1);continue;}
   const LiveData d=liveSnapshot();
   if ((uint32_t)(now-lastStatus)>=STATUS_EVERY_MS) {
     lastStatus=now;
@@ -1872,7 +1928,7 @@ void transportTask(void*) {
     put16(p+14,(uint16_t)d.activityMg); put16(p+16,d.imuHz);
     put16(p+18,(uint16_t)(i2cErrors & 0xFFFF));
     chrStatus->setValue(p,sizeof(p));
-    if (connected) timedNotify(chrStatus);
+    if (linkMatches(pass.epoch) && !uxQueueMessagesWaiting(eventQueue)) timedNotify(chrStatus);
   }
   if (streamRaw && (uint32_t)(now-lastRaw)>=RAW_EVERY_MS) {
     lastRaw=now;
@@ -1883,10 +1939,15 @@ void transportTask(void*) {
     put16(p+14,(uint16_t)d.rawGxX10); put16(p+16,(uint16_t)d.rawGyX10);
     put16(p+18,(uint16_t)d.rawGzX10);
     chrRaw->setValue(p,sizeof(p));
-    if (connected) timedNotify(chrRaw);
+    if (linkMatches(pass.epoch) && !uxQueueMessagesWaiting(eventQueue)) timedNotify(chrRaw);
   }
   const AxesConfig ac=axesConfig();
-  if (ac.enabled && ac.hz==20 && (uint32_t)(now-lastAxes)>=AXES_EVERY_MS) {
+  static uint32_t legacyGeneration=0,lastLegacySample=0;
+  static bool legacyHasSample=false;
+  if(legacyGeneration!=ac.generation){legacyGeneration=ac.generation;legacyHasSample=false;}
+  if (ac.enabled && ac.hz==20 && d.sourceGeneration==ac.generation &&
+      (d.flags&0x24)==0x24 && !(d.flags&0x10) && (uint32_t)(millis()-d.ms)<=30u &&
+      (!legacyHasSample || lastLegacySample!=d.ms) && (uint32_t)(now-lastAxes)>=AXES_EVERY_MS) {
     lastAxes=now;
     uint8_t p[20]={};
     p[0]=2; p[1]=TRACKER_ID; put16(p+2,++axisSeq);
@@ -1895,28 +1956,33 @@ void transportTask(void*) {
     put16(p+12,(uint16_t)d.bodyAzMg); put16(p+14,(uint16_t)d.bodyGxX10);
     put16(p+16,(uint16_t)d.bodyGyX10); put16(p+18,(uint16_t)d.bodyGzX10);
     chrAxes->setValue(p,sizeof(p));
-    if (connected && (d.flags&0x20)) timedNotify(chrAxes);
+    if (axesMatch(ac.generation) && !uxQueueMessagesWaiting(eventQueue) && axesCccd->getNotifications()){
+      lastLegacySample=d.ms;legacyHasSample=true;timedNotify(chrAxes);
+    }
   }
   // High-rate branch: latest acquired sample only; EVENT remains first.
   // Sequence gaps expose skipped slots/overwrites instead of concealing them.
   if(connected && ac.enabled && ac.hz>20 && axesCccd && axesCccd->getNotifications()){
     uint8_t p[20]={2,TRACKER_ID};
     bool send=false;
-    const uint32_t txNow=millis();
     portENTER_CRITICAL(&axesMux);
     if(axesMode.generation==ac.generation&&axesMode.pending){
-      const uint32_t age=txNow-axesMode.sampleMs;
-      if(age<=30u && (d.flags&0x24)==0x24 && !(d.flags&0x10)){
+      const uint32_t age=millis()-axesMode.sampleMs; // clock read after mailbox selection
+      if(age<=30u){ // publisher cleared invalid samples under this lock
         put16(p+2,axesMode.sequence);put32(p+4,axesMode.sampleMs);
         for(int k=0;k<6;++k)put16(p+8+2*k,(uint16_t)axesMode.sample[k]);
         if(age>axesMode.maxAge)axesMode.maxAge=(uint16_t)age;
-        ++axesMode.attempts;send=true;
+        send=true;
       }else ++axesMode.skipped;
       axesMode.pending=false;
     }
     portEXIT_CRITICAL(&axesMux);
-    if(send && bleConnected && axesConfig().generation==ac.generation){
-      chrAxes->setValue(p,sizeof(p));timedNotify(chrAxes);
+    if(send){
+      const bool submit=axesMatch(ac.generation) && !uxQueueMessagesWaiting(eventQueue);
+      if(submit){chrAxes->setValue(p,sizeof(p));timedNotify(chrAxes);}
+      portENTER_CRITICAL(&axesMux);
+      if(ac.generation==axesMode.generation){if(submit)++axesMode.attempts;else ++axesMode.skipped;}
+      portEXIT_CRITICAL(&axesMux);
     }
   }
   // Explicit opt-in legacy reference at 20 Hz. Independent UUID/sequence.
@@ -1925,14 +1991,14 @@ void transportTask(void*) {
   static uint16_t refSeq=0;
   static bool refHasSample=false;
   if(refGeneration!=ac.generation){refGeneration=ac.generation;refSeq=0;refHasSample=false;lastRef=now;}
-  if(connected&&ac.enabled&&ac.hz>20&&ac.reference&&axesRefCccd&&axesRefCccd->getNotifications()&&
+  if(connected&&d.sourceGeneration==ac.generation&&ac.enabled&&ac.hz>20&&ac.reference&&axesRefCccd&&axesRefCccd->getNotifications()&&
      (uint32_t)(now-lastRef)>=50u&&(d.flags&0x24)==0x24&&!(d.flags&0x10)&&
      (uint32_t)(millis()-d.ms)<=30u&&(!refHasSample||lastRefSample!=d.ms)){
     lastRef=now;lastRefSample=d.ms;refHasSample=true;
     uint8_t p[20]={2,TRACKER_ID};put16(p+2,++refSeq);put32(p+4,d.ms);
     const int16_t v[6]={d.bodyAxMg,d.bodyAyMg,d.bodyAzMg,d.bodyGxX10,d.bodyGyX10,d.bodyGzX10};
     for(int k=0;k<6;++k)put16(p+8+2*k,(uint16_t)v[k]);
-    if(bleConnected&&axesConfig().generation==ac.generation){chrAxesRef->setValue(p,sizeof(p));timedNotify(chrAxesRef);}
+    if(axesMatch(ac.generation)&&!uxQueueMessagesWaiting(eventQueue)){chrAxesRef->setValue(p,sizeof(p));timedNotify(chrAxesRef);}
   }
   // Optional RAW session diagnostic: +5Hz x20 bytes per tracker, separate V3.
   static uint32_t lastLiftDiag=0;
@@ -1941,7 +2007,7 @@ void transportTask(void*) {
     uint8_t l[20]={3,TRACKER_ID,d.liftState,d.liftReason}; put32(l+4,d.ms);
     put16(l+8,(uint16_t)d.liftVelocityMmS); put16(l+10,(uint16_t)d.liftMinVelocityMmS);
     put16(l+12,d.liftOnsets); put16(l+14,d.liftRearms); put16(l+16,d.liftFaults); put16(l+18,BiofitDiag::Version);
-    chrTransport->setValue(l,sizeof(l)); timedNotify(chrTransport);
+    chrTransport->setValue(l,sizeof(l)); if(linkMatches(pass.epoch)&&!uxQueueMessagesWaiting(eventQueue))timedNotify(chrTransport);
   }
   if (connected && (uint32_t)(now-lastTransport)>=1000) {
     lastTransport=now;
@@ -1950,14 +2016,14 @@ void transportTask(void*) {
     put16(p+8,queueHighWater); put16(p+10,capped16(droppedEvents));
     put16(p+12,maxQueueAgeMs); put16(p+14,maxNotifyMs);
     put16(p+16,maxTransportGapMs); put16(p+18,capped16(notifyErrors));
-    chrTransport->setValue(p,sizeof(p)); timedNotify(chrTransport);
+    chrTransport->setValue(p,sizeof(p)); if(linkMatches(pass.epoch)&&!uxQueueMessagesWaiting(eventQueue))timedNotify(chrTransport);
     // V2 diagnostic extension, <=20 bytes. Existing V1 transport stays intact.
     // State at 1Hz; one configuration/counter page per second (cycle 3s).
     uint8_t q[20]={2,TRACKER_ID,0,d.flags}; put32(q+4,d.ms);
     put16(q+8,d.restCount); put16(q+10,d.disarmedMs);
     put16(q+12,(uint16_t)d.upMg); put16(q+14,(uint16_t)d.velocityMmS);
     put16(q+16,d.biasNormX100); put16(q+18,d.gravityMg);
-    chrTransport->setValue(q,sizeof(q)); timedNotify(chrTransport);
+    chrTransport->setValue(q,sizeof(q)); if(linkMatches(pass.epoch)&&!uxQueueMessagesWaiting(eventQueue))timedNotify(chrTransport);
     static uint8_t page=1;
     const RuntimeConfig c=configSnapshot();
     q[2]=page; q[3]=d.autoEnabled;
@@ -1973,7 +2039,7 @@ void transportTask(void*) {
       put16(q+8,d.rearms); put16(q+10,d.upBlockReason); put16(q+12,d.blockedSamples);
       put16(q+14,d.calSamples); put16(q+16,d.restRejected); put16(q+18,BiofitDiag::Version);
     }
-    chrTransport->setValue(q,sizeof(q)); timedNotify(chrTransport);
+    chrTransport->setValue(q,sizeof(q)); if(linkMatches(pass.epoch)&&!uxQueueMessagesWaiting(eventQueue))timedNotify(chrTransport);
     page=page==3?1:page+1;
     // V4 AXES telemetry only while explicitly streaming at high rate.
     // Counts modulo 65536, attempts not deliveries. Existing pages untouched.
@@ -1988,7 +2054,7 @@ void transportTask(void*) {
         put16(a+16,d.imuHz);put16(a+18,(uint16_t)axesMode.clip);
       }
       portEXIT_CRITICAL(&axesMux);
-      if(same&&bleConnected){chrTransport->setValue(a,sizeof(a));timedNotify(chrTransport);}
+      if(same&&axesMatch(ac.generation)){chrTransport->setValue(a,sizeof(a));if(linkMatches(pass.epoch)&&!uxQueueMessagesWaiting(eventQueue))timedNotify(chrTransport);}
     }
   }
     vTaskDelay(pdMS_TO_TICKS(2));
