@@ -71,8 +71,16 @@ for p in paths:
     base=subprocess.check_output(['git','show','58372c5927c75792395a68606ff9f40fd061fc5b:'+str(p.relative_to(root))],cwd=root,text=True)
     current=function(s,'processSample')
     current=current.replace('    publishFastAxes(d,s.us,false);\n','').replace('  publishFastAxes(d,s.us,(d.flags&0x24)==0x24 && !(d.flags&0x10));\n','')
+    marker='    setLive(d,false); // calibration branch did not calculate anatomical components'
+    assert current.count(marker)==1
+    current=current.replace(marker,'    setLive(d);')
     assert current==function(base,'processSample'), 'detector drift'
-    assert function(s,'pushEvent')==function(base,'pushEvent')
+    origin='  p.connectionEpoch = acquiredEpoch;\n'
+    assert function(s,'pushEvent').count(origin)==1
+    assert function(s,'pushEvent').replace(origin,'')==function(base,'pushEvent')
+    assert 'AXREV,300,1' in s
+    assert 'd.sourceGeneration==ac.generation' in s
+    assert 'if(!evt.connectionEpoch || !linkMatches(evt.connectionEpoch))' in s
     tx=function(s,'transportTask')
     assert tx.index('timedNotify(chrEvents)')<tx.index('timedNotify(chrAxes)')
     assert 'constexpr uint32_t AXES_EVERY_MS = 50' in s
