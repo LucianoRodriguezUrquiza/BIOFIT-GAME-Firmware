@@ -1,3 +1,9 @@
+# V3.0 MultiRate — revisión 1 (AXREV1)
+
+03/12/2026: se integra el candidato corregido por Astra sobre FW300 en feat/firmware-v300-multirate, sin cambiar main ni FW231. Ver [REVISION_V300.md](REVISION_V300.md). Los sketches coinciden exactamente con el candidato auditado y las diez pruebas de intercalado se reejecutaron con éxito en host. FW300 informa 300, AXREV informa 1, LCD VERSION 3.0. APK DASH y RUNNER pendientes de compatibilidad; no flashear para jugar hasta comprobarlas. Pruebas físicas pendientes.
+
+---
+
 # V3.0 MultiRate experimental — FW300
 
 Rama feat/firmware-v300-multirate, basada en FW231. [Revisión 3.0, contrato AXCAP/AXRATE/AXFILTER/AXREF/AXSTREAM y relevo Unity](REVISION_V300.md). AXES 20/50/100 Hz; IIR causal experimental y referencia 20 Hz opcional. UP, LIFT, NVS, calibración, BMD y ODR conservados. LCD VERSION 3.0. DASH requiere actualización de compatibilidad de versión; Runner aún pendiente de integrar. No se promueve main. Validación física pendiente.
