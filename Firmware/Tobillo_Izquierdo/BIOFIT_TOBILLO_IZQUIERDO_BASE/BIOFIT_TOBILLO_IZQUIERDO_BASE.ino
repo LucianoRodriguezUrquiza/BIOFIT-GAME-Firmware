@@ -371,6 +371,11 @@ struct AxesMode {
   uint8_t hz=20;
   bool enabled=false,filtered=true,reference=false;
   bool pending=false;
+  // Two-slot bounded mailbox only for opt-in AXPAIR at 100 Hz.
+  bool paired=false, previousPending=false;
+  uint16_t mtu=23,previousSequence=0;
+  uint32_t previousMs=0;
+  int16_t previousSample[6]={};
   uint32_t sampleMs=0;
   uint16_t sequence=0;
   int16_t sample[6]={};
@@ -380,12 +385,12 @@ struct AxesMode {
 AxesMode axesMode;
 bool restartAdvertising=false;
 uint16_t rejectedCommands=0, staleEvents=0;
-struct AxesConfig {uint32_t epoch,generation;uint8_t hz;bool enabled,filtered,reference,connected;};
+struct AxesConfig {uint32_t epoch,generation;uint8_t hz;bool enabled,filtered,reference,connected,paired;uint16_t mtu;};
 AxesConfig acquiredConfig{}; // single writer and reader: imuTask
 AxesConfig axesConfig();
 AxesConfig axesConfig(){
   portENTER_CRITICAL(&axesMux);
-  AxesConfig c={axesMode.epoch,axesMode.generation,axesMode.hz,axesMode.enabled,axesMode.filtered,axesMode.reference,bleConnected};
+  AxesConfig c={axesMode.epoch,axesMode.generation,axesMode.hz,axesMode.enabled,axesMode.filtered,axesMode.reference,bleConnected,axesMode.paired,axesMode.mtu};
   portEXIT_CRITICAL(&axesMux);
   return c;
 }
@@ -399,7 +404,7 @@ bool axesMatch(uint32_t generation){
 }
 void resetAxesLocked(){
   if(++axesMode.generation==0)++axesMode.generation;
-  axesMode.pending=false;
+  axesMode.pending=false;axesMode.previousPending=false;
   axesMode.sequence=0;
   axesMode.selected=axesMode.attempts=axesMode.skipped=axesMode.clip=0;
   axesMode.maxAge=0;
@@ -410,7 +415,7 @@ void axesConnection(bool connected){
   streamRaw=false;
   if(!connected)restartAdvertising=true;
   if(++axesMode.epoch==0)++axesMode.epoch;
-  axesMode.enabled=false;axesMode.hz=20;axesMode.filtered=true;axesMode.reference=false;
+  axesMode.enabled=false;axesMode.hz=20;axesMode.filtered=true;axesMode.reference=false;axesMode.paired=false;axesMode.mtu=23;
   resetAxesLocked();
   portEXIT_CRITICAL(&axesMux);
 }
@@ -428,7 +433,7 @@ void publishFastAxes(const LiveData &d,uint32_t us,bool valid){
     axesDspValid=false;axesFilter.Reset();axesSchedule.Reset();
     portENTER_CRITICAL(&axesMux);
     if(axesMode.generation==c.generation && axesMode.pending){
-      ++axesMode.skipped;axesMode.pending=false;
+      axesMode.skipped+=axesMode.previousPending?2:1;axesMode.pending=false;axesMode.previousPending=false;
     }
     portEXIT_CRITICAL(&axesMux);
     return;
@@ -454,7 +459,13 @@ void publishFastAxes(const LiveData &d,uint32_t us,bool valid){
     if(slots){
       axesMode.selected+=slots;
       axesMode.skipped+=slots-1;
-      if(axesMode.pending)++axesMode.skipped;
+      if(axesMode.pending){
+        if(c.paired){
+          if(axesMode.previousPending)++axesMode.skipped;
+          axesMode.previousPending=true;axesMode.previousMs=axesMode.sampleMs;axesMode.previousSequence=axesMode.sequence;
+          for(int k=0;k<6;++k)axesMode.previousSample[k]=axesMode.sample[k];
+        }else ++axesMode.skipped;
+      }
       axesMode.sequence=(uint16_t)(axesMode.sequence+slots);
       axesMode.sampleMs=d.ms;
       for(int k=0;k<6;++k)axesMode.sample[k]=out[k];
@@ -509,6 +520,13 @@ void pushEvent(uint8_t type, uint32_t timestamp, float gyroDps, float upG, uint8
 class BiofitServerCallbacks : public BLEServerCallbacks {
   void onConnect(BLEServer*) override { axesConnection(true); }
   void onDisconnect(BLEServer*) override { axesConnection(false); }
+#if defined(CONFIG_BLUEDROID_ENABLED)
+  void onMtuChanged(BLEServer* server,esp_ble_gatts_cb_param_t* param) override {
+    portENTER_CRITICAL(&axesMux);
+    if(bleConnected&&param->mtu.conn_id==server->getConnId())axesMode.mtu=param->mtu.mtu;
+    portEXIT_CRITICAL(&axesMux);
+  }
+#endif
 };
 class ConfigWriteCallbacks : public BLECharacteristicCallbacks {
   void onWrite(BLECharacteristic *p) override {
@@ -528,6 +546,7 @@ class ConfigWriteCallbacks : public BLECharacteristicCallbacks {
 };
 void startBLE() {
   BLEDevice::init(TRACKER_NAME);
+  BLEDevice::setMTU(64); // local capacity; actual peer MTU must be negotiated
   bleServer = BLEDevice::createServer();
   bleServer->setCallbacks(new BiofitServerCallbacks());
   BLEService *svc = bleServer->createService(BLEUUID(UUID_SERVICE), 40); // siete caracteristicas + CCCD
@@ -1564,7 +1583,19 @@ void runCommand(String command, uint32_t connectionEpoch) {
     if (!axisReady && t!=6) { replyConfig("ERR,AXIS"); return; }
     pendingTest=t; replyConfig("OK,TEST,"+mode); return;
   }
-  if(command=="AXREV"){replyConfig("AXREV,300,1");return;}
+  if(command=="AXREV"){replyConfig("AXREV,300,2");return;}
+  if(command=="AXMTU"){replyConfig("AXMTU,"+String(axesConfig().mtu));return;}
+  if(command=="AXPAIR"){replyConfig(axesConfig().paired?"AXPAIR,1":"AXPAIR,0");return;}
+  if(command=="AXPAIR,0"||command=="AXPAIR,1"){
+    const bool enable=command.endsWith("1");bool stale=false,allowed=false;
+    portENTER_CRITICAL(&axesMux);
+    stale=connectionEpoch!=0&&connectionEpoch!=axesMode.epoch;
+    if(!stale){allowed=!axesMode.enabled&&(!enable||(axesMode.hz==100&&axesMode.mtu>=45));
+      if(allowed&&axesMode.paired!=enable){axesMode.paired=enable;resetAxesLocked();}}
+    portEXIT_CRITICAL(&axesMux);
+    if(stale)return;
+    replyConfig(allowed?"OK,"+command:"ERR,AXPAIR,STATE");return;
+  }
   if(command=="AXERR"){
     portENTER_CRITICAL(&axesMux);
     const unsigned cmd=rejectedCommands,evt=staleEvents;
@@ -1595,10 +1626,10 @@ void runCommand(String command, uint32_t connectionEpoch) {
     stale=connectionEpoch!=0&&connectionEpoch!=axesMode.epoch;
     if(!stale){
       busy=(rate||filter||ref)&&axesMode.enabled;
-      invalid=ref&&value==1&&axesMode.hz==20;
+      invalid=(ref&&value==1&&axesMode.hz==20)||(!rate&&!filter&&!ref&&value==1&&axesMode.paired&&axesMode.mtu<45);
       if(!busy&&!invalid){
         if(rate){
-          if(axesMode.hz!=value){axesMode.hz=(uint8_t)value;if(value==20)axesMode.reference=false;resetAxesLocked();}
+          if(axesMode.hz!=value){axesMode.hz=(uint8_t)value;if(value==20)axesMode.reference=false;if(value!=100)axesMode.paired=false;resetAxesLocked();}
         }else if(filter){
           if(axesMode.filtered!=(value!=0)){axesMode.filtered=value!=0;resetAxesLocked();}
         }else if(ref){
@@ -1960,28 +1991,51 @@ void transportTask(void*) {
       lastLegacySample=d.ms;legacyHasSample=true;timedNotify(chrAxes);
     }
   }
-  // High-rate branch: latest acquired sample only; EVENT remains first.
-  // Sequence gaps expose skipped slots/overwrites instead of concealing them.
+  // High-rate transport. Single mode unchanged; AXPAIR groups two complete
+  // original records. Prefix A2 02 makes a truncated pair invalid even at 20 bytes.
+  // Maximum two pending samples; never build an unbounded FIFO in the IMU task.
   if(connected && ac.enabled && ac.hz>20 && axesCccd && axesCccd->getNotifications()){
-    uint8_t p[20]={2,TRACKER_ID};
-    bool send=false;
+    uint8_t p[42]={};uint8_t length=0,records=0;
     portENTER_CRITICAL(&axesMux);
     if(axesMode.generation==ac.generation&&axesMode.pending){
-      const uint32_t age=millis()-axesMode.sampleMs; // clock read after mailbox selection
-      if(age<=30u){ // publisher cleared invalid samples under this lock
-        put16(p+2,axesMode.sequence);put32(p+4,axesMode.sampleMs);
-        for(int k=0;k<6;++k)put16(p+8+2*k,(uint16_t)axesMode.sample[k]);
-        if(age>axesMode.maxAge)axesMode.maxAge=(uint16_t)age;
-        send=true;
-      }else ++axesMode.skipped;
-      axesMode.pending=false;
+      const uint32_t txNow=millis();
+      const uint32_t age=txNow-axesMode.sampleMs;
+      const bool pairMode=axesMode.paired;
+      if(age>30u||(pairMode&&axesMode.mtu<45)){
+        axesMode.skipped+=axesMode.previousPending?2:1;
+        axesMode.pending=false;axesMode.previousPending=false;
+      }else{
+        if(axesMode.previousPending&&(uint32_t)(txNow-axesMode.previousMs)>30u){
+          ++axesMode.skipped;axesMode.previousPending=false;
+        }
+        // In pair mode, wait at most 15 ms from the oldest pending sample
+        // for a second real sample. Timeout flush is an original single record.
+        const bool two=pairMode&&axesMode.previousPending;
+        if(!pairMode||two||age>=15u){
+          uint8_t* latest=p;
+          if(two){
+            p[0]=0xA2;p[1]=2;
+            uint8_t* first=p+2;first[0]=2;first[1]=TRACKER_ID;
+            put16(first+2,axesMode.previousSequence);put32(first+4,axesMode.previousMs);
+            for(int k=0;k<6;++k)put16(first+8+2*k,(uint16_t)axesMode.previousSample[k]);
+            const uint32_t oldAge=txNow-axesMode.previousMs;
+            if(oldAge>axesMode.maxAge)axesMode.maxAge=(uint16_t)oldAge;
+            latest=p+22;records=2;length=42;
+          }else{records=1;length=20;}
+          latest[0]=2;latest[1]=TRACKER_ID;
+          put16(latest+2,axesMode.sequence);put32(latest+4,axesMode.sampleMs);
+          for(int k=0;k<6;++k)put16(latest+8+2*k,(uint16_t)axesMode.sample[k]);
+          if(age>axesMode.maxAge)axesMode.maxAge=(uint16_t)age;
+          axesMode.pending=false;axesMode.previousPending=false;
+        }
+      }
     }
     portEXIT_CRITICAL(&axesMux);
-    if(send){
+    if(records){
       const bool submit=axesMatch(ac.generation) && !uxQueueMessagesWaiting(eventQueue);
-      if(submit){chrAxes->setValue(p,sizeof(p));timedNotify(chrAxes);}
+      if(submit){chrAxes->setValue(p,length);timedNotify(chrAxes);}
       portENTER_CRITICAL(&axesMux);
-      if(ac.generation==axesMode.generation){if(submit)++axesMode.attempts;else ++axesMode.skipped;}
+      if(ac.generation==axesMode.generation){if(submit)axesMode.attempts+=records;else axesMode.skipped+=records;}
       portEXIT_CRITICAL(&axesMux);
     }
   }
@@ -2044,7 +2098,7 @@ void transportTask(void*) {
     // V4 AXES telemetry only while explicitly streaming at high rate.
     // Counts modulo 65536, attempts not deliveries. Existing pages untouched.
     if(ac.enabled&&ac.hz>20){
-      uint8_t a[20]={4,TRACKER_ID,ac.hz,(uint8_t)(1|(ac.filtered?2:0)|(ac.reference?4:0))};
+      uint8_t a[20]={4,TRACKER_ID,ac.hz,(uint8_t)(1|(ac.filtered?2:0)|(ac.reference?4:0)|(ac.paired?8:0))};
       put32(a+4,millis());
       portENTER_CRITICAL(&axesMux);
       const bool same=axesMode.generation==ac.generation;

@@ -78,7 +78,9 @@ for p in paths:
     origin='  p.connectionEpoch = acquiredEpoch;\n'
     assert function(s,'pushEvent').count(origin)==1
     assert function(s,'pushEvent').replace(origin,'')==function(base,'pushEvent')
-    assert 'AXREV,300,1' in s
+    assert 'AXREV,300,2' in s
+    assert 'AXMTU,' in s and 'AXPAIR,1' in s
+    assert 'axesMode.mtu<45' in s and 'p[0]=0xA2;p[1]=2;' in s
     assert 'd.sourceGeneration==ac.generation' in s
     assert 'if(!evt.connectionEpoch || !linkMatches(evt.connectionEpoch))' in s
     tx=function(s,'transportTask')

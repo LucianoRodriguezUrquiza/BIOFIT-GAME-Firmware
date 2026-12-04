@@ -1,3 +1,5 @@
+**04/12/2026:** FW300 AXREV2 experimental, ver [REVISION_AXREV2.md](REVISION_AXREV2.md). Requiere APK R0.9.2.3 para AXPAIR; no altera DASH ni AXES de 20/50.
+
 # V3.0 MultiRate — revisión 1 (AXREV1)
 
 03/12/2026: se integra el candidato corregido por Astra sobre FW300 en feat/firmware-v300-multirate, sin cambiar main ni FW231. Ver [REVISION_V300.md](REVISION_V300.md). Los sketches coinciden exactamente con el candidato auditado y las diez pruebas de intercalado se reejecutaron con éxito en host. FW300 informa 300, AXREV informa 1, LCD VERSION 3.0. APK DASH y RUNNER pendientes de compatibilidad; no flashear para jugar hasta comprobarlas. Pruebas físicas pendientes.

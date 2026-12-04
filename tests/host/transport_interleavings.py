@@ -81,6 +81,35 @@ int main(int argc,char** argv){
    setLive(d);transportTask(nullptr);actual=cs[2].count;expected=0;
  }
  if(name=="fin_calibracion_20"){axesMode.hz=20;setLive(d,false);transportTask(nullptr);actual=cs[1].count;expected=0;}
+ if(name=="pair_two"||name=="pair_expired"||name=="pair_epoch"||name=="pair_overwrite"){
+   axesMode.paired=true;axesMode.mtu=64;acquiredConfig=axesConfig();
+   d.ms=100;d.bodyAxMg=123;publishFastAxes(d,100000,true);transportTask(nullptr);
+   assert(cs[1].count==0);
+   mockNow=112;d.ms=112;d.bodyAxMg=-456;publishFastAxes(d,112000,true);
+   if(name=="pair_expired"){mockNow=145;transportTask(nullptr);actual=cs[1].count;expected=0;assert(axesMode.skipped==2);}
+   else if(name=="pair_epoch"){axesConnection(false);axesConnection(true);transportTask(nullptr);actual=cs[1].count;expected=0;}
+   else {
+     if(name=="pair_overwrite"){mockNow=122;d.ms=122;d.bodyAxMg=789;publishFastAxes(d,122000,true);}
+     transportTask(nullptr);actual=cs[1].count;expected=1;
+     auto b=cs[1].last;assert(b.size()==42&&b[0]==0xA2&&b[1]==2&&b[2]==2&&b[22]==2);
+     assert(b[6]==(name=="pair_overwrite"?112:100)&&b[26]==(name=="pair_overwrite"?122:112));
+     assert(axesMode.attempts==2);
+     assert(axesMode.skipped==(name=="pair_overwrite"?1u:0u));
+   }
+ }
+ if(name=="pair_timeout"||name=="pair_bad_mtu"){
+   axesMode.paired=true;axesMode.mtu=name=="pair_bad_mtu"?23:64;acquiredConfig=axesConfig();
+   d.ms=100;publishFastAxes(d,100000,true);transportTask(nullptr);
+   assert(cs[1].count==0);mockNow=115;transportTask(nullptr);
+   actual=cs[1].count;expected=name=="pair_timeout"?1:0;
+   if(actual)assert(cs[1].last.size()==20&&axesMode.attempts==1);
+ }
+ if(name=="pair_event_priority"){
+   axesMode.paired=true;axesMode.mtu=64;acquiredConfig=axesConfig();
+   d.ms=100;publishFastAxes(d,100000,true);transportTask(nullptr);
+   pushEvent(3,101,21,.15f,0x13);mockNow=112;d.ms=112;publishFastAxes(d,112000,true);
+   transportTask(nullptr);actual=cs[0].count;expected=1;assert(cs[1].last.size()==42);
+ }
  if(name=="wrap_millis"){
    mockNow=4;lastStatus=4;d.ms=0xfffffffeu;setLive(d);
    axesMode.sampleMs=d.ms;axesMode.pending=true;transportTask(nullptr);actual=cs[1].count;expected=1;
@@ -90,7 +119,7 @@ int main(int argc,char** argv){
  return actual==expected?0:3;
 }
 '''
-cases=['reloj_mailbox','evento_reconexion','evento_vigente','snapshot_anterior_20','20_duplicado','stream_raw','pausa_larga','ref_anterior','fin_calibracion_20','wrap_millis']
+cases=['reloj_mailbox','evento_reconexion','evento_vigente','snapshot_anterior_20','20_duplicado','stream_raw','pausa_larga','ref_anterior','fin_calibracion_20','wrap_millis','pair_two','pair_expired','pair_epoch','pair_overwrite','pair_timeout','pair_bad_mtu','pair_event_priority']
 def run():
     p=next((ROOT/'Firmware').rglob('*IZQUIERDO*.ino'))
     s=p.read_text()
@@ -104,5 +133,5 @@ def run():
         exe=temp/'test'
         subprocess.run(['g++','-std=c++17','-O1','-fsanitize=undefined','-I'+str(p.parent),str(path),'-o',str(exe)],check=True)
         for case in cases:subprocess.run([exe,case],check=True)
-    print('PASS: 10 AXREV1 transport scenarios (mock hardware)')
+    print('PASS: 17 legacy + paired AXREV2 transport scenarios (mock hardware)')
 if __name__=='__main__':run()

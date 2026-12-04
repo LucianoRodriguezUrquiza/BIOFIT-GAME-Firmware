@@ -1,0 +1,11 @@
+# FW300 AXREV2 — AXPAIR (100 Hz opt-in)
+
+Base AXREV1 b269f5b. Observación R0.9.2.2: 100 Hz RX 72.6/73.0, SENSOR_AGE ~2321/2322 ms, AXREF ~2336/2324, cola C# 1/31 y 6/7 ms, FW age max 4/3, skipped 0, notify errors 0, IMU 224/223. HIGH solicitado no resolvió. Compatible con backlog posterior al mailbox; no medición de intervalo radio ni latencia absoluta.
+
+Cambios: BLE Version 300, AXREV,300,2; LCD VERSION 3.0; mismos algoritmos, ODR, rangos, NVS, STATUS/EVENT/AXREF y UUID. En cada conexión AXPAIR=0 y AXRATE=20. Local MTU 64; AXMTU devuelve MTU efectivamente notificado por BLE server, inicial 23. Con AXSTREAM,0, AXRATE,100 y MTU>=45, AXPAIR,1 y readback; no persistente. AXPAIR,0 revierte. Al bajar tasa se desactiva automáticamente. Cliente viejo conserva formato 20 bytes. DASH BMD15 y AXES OFF no cambia. No flashear con erase all flash.
+
+AXPAIR: notificación AXES de 42 bytes A2 02 + dos registros AXES v2 de 20 bytes completos; cada uno conserva secuencia/timestamp/6 i16. MTU>=45. Dos slots, overwrite sólo el más viejo cuando lleno, contadores por MUESTRAS no notificaciones. Nunca interpolar ni duplicar. Si sólo queda una muestra, enviar registro v2 a partir de edad 15ms; descartar >30ms. Al invalidar CAL o cambiar generación limpiar ambos slots. EVENT se drena primero y no espera lote. Si prioridad EVENT impide enviar, contabilizar descarte. Intentos no equivalen a entregas. Telemetría v4 flag bit3 AXPAIR. No altera perfil BMD, detectores ni filtros.
+
+Nominal ambos trackers: 200->100 AXES notificaciones/s, 268->168 total, payload 5.56 kB/s incluyendo cabecera por lote; no garantía de 100Hz ni de evitar fragmentación LL. Primera muestra espera nominal ~10 ms, timeout 15ms en ausencia del par. Segunda casi inmediata. Se conserva gate de antigüedad 250ms en Runner. No rebajar relojes. Si aún hay backlog, investigar entrega Android/JNI y control de flujo, no aumentar gate.
+
+Host: 10 escenarios previos + 7 par/timeout/MTU/overwrite/epoch/expired/EVENT. Compilación ESP32-S3 de ambos sketches en CI; comprobar resultado real antes de flashear. Validación radio pendiente. Reversión: reflashear FW300 AXREV1 conservado en b269f5b y APK R0.9.2.2, sin borrar NVS. Fuentes: Android BluetoothGatt.requestMtu y callback onMtuChanged; Arduino-ESP32 3.3.5 BLEServer callback; Espressif BLE performance.

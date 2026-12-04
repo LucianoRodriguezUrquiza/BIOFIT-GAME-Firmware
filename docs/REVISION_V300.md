@@ -1,3 +1,5 @@
+**04/12/2026 — AXREV2 experimental:** [REVISION_AXREV2.md](REVISION_AXREV2.md) añade AXPAIR opt-in a 100 Hz. AXREV1 permanece en historial; detector y protocolo base intactos.
+
 # BIOFIT GAME — Firmware 3.0 (FW300) MultiRate
 
 ## Actualización 03/12/2026 — FW300 AXREV1 (auditoría independiente Astra)
